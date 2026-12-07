@@ -205,6 +205,29 @@ class ControlOverlay(QWidget):
             self.hide()
 
 
+class WindowPlaceholder(QWidget):
+    """
+    A plain panel in the window's background colour, held in the window's place while the
+    real window changes size out of sight.
+    """
+    def __init__(self, owner: QWidget):
+        super().__init__(owner, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.NoDropShadowWindowHint | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.radius = 12
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = QPainterPath()
+        if self.radius:
+            path.addRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), self.radius, self.radius)
+        else:
+            path.addRect(QRectF(self.rect()))
+        painter.fillPath(path, LiquidTheme.BG_DARK)
+
 class MainWindow(QMainWindow):
     """Prism Player Main Window."""
 
@@ -285,6 +308,11 @@ class MainWindow(QMainWindow):
 
         self.is_video_mode = False
         self._fs_normal_rect = None    # maximized window's own restore size while fullscreen
+        # Fullscreen entered with F / the dock button. Not isFullScreen(): Qt also flags a
+        # maximized frameless window as fullscreen when it covers the whole monitor
+        # (auto-hidden taskbar), which would hide the title bar and menus on a plain maximize.
+        self._media_fullscreen = False
+        self._uncloak_pending = False  # window hidden until a frame of its new size is painted
         self.dock_visible = True
         self._is_playing = False
         self.is_minimal_view = False
@@ -395,6 +423,7 @@ class MainWindow(QMainWindow):
         self.control_dock = self._create_control_dock()
         self.body_layout.addWidget(self.control_dock)
         self.overlay = ControlOverlay(self)
+        self._placeholder = WindowPlaceholder(self)  # created up front: showing it must be quick
 
         main_layout.addWidget(self.outer_card)
 
@@ -1057,6 +1086,10 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "overlay"):
             return  # UI not built yet
         if event.type() == QEvent.Type.WindowStateChange:
+            # Windows can leave fullscreen on its own (Win+Down, display change)
+            if self._media_fullscreen and not self.isFullScreen():
+                self._media_fullscreen = False
+                self._fs_normal_rect = None
             self._update_chrome()
             if self.isMinimized():
                 self.overlay.hide_now()
@@ -1103,7 +1136,7 @@ class MainWindow(QMainWindow):
 
     def keyPressEvent(self, event: QKeyEvent):
         # Every other key is a menu action shortcut (see _create_menubar)
-        if event.key() == Qt.Key.Key_Escape and self.isFullScreen():
+        if event.key() == Qt.Key.Key_Escape and self._media_fullscreen:
             self._toggle_fullscreen()
         super().keyPressEvent(event)
 
@@ -1138,6 +1171,12 @@ class MainWindow(QMainWindow):
             painter.drawPath(bg_path)
 
         painter.end()
+        if self._uncloak_pending:
+            # Uncloak once this frame matches the native window (Qt flushes it right after this)
+            dpr = self.devicePixelRatioF()
+            cw, ch = win.client_size(int(self.winId()))
+            if abs(cw - self.width() * dpr) <= 1 and abs(ch - self.height() * dpr) <= 1:
+                QTimer.singleShot(0, self._uncloak)
         if not self._first_painted:
             self._first_painted = True
             QTimer.singleShot(0, self._finish_startup)  # runs once this first frame is on screen
@@ -1945,28 +1984,67 @@ class MainWindow(QMainWindow):
             self._show_dock()
 
     def _toggle_maximize(self):
-        if self.isMaximized():
-            self.showNormal()
-        else:
-            self.showMaximized()
+        self._change_window_state(self.showNormal if self.isMaximized() else self.showMaximized)
 
     def _toggle_fullscreen(self):
+        self._change_window_state(self._switch_fullscreen)
+
+    def _change_window_state(self, apply):
+        """
+        Windows moves and resizes the translucent (layered) window at once, but keeps showing
+        Qt's last frame until the next one is painted: maximizing, the old small picture jumped
+        to the corner and only then grew. The window is cloaked (off screen, still active) until
+        a frame of the new size is in, and a plain panel in the window's colour holds its place
+        meanwhile, so the desktop doesn't flash through. A real still of the frame would cost
+        ~150 ms per click (LibVLC's video can only be read back through PrintWindow).
+        """
+        if self._uncloak_pending:  # a change still in progress: finish it first
+            self._uncloak()
+        ph = self._placeholder
+        ph.radius = 0 if (self.isMaximized() or self.isFullScreen()) else 12
+        ph.setGeometry(self.geometry())
+        ph.show()
+        ph.repaint()
+        win.dwm_flush()  # the panel is on screen before the window goes
+        self._uncloak_pending = True
+        win.set_cloak(int(self.winId()), True)
+        if self.overlay.isVisible():
+            win.set_cloak(int(self.overlay.winId()), True)
+        apply()
+        self.update()
+        QTimer.singleShot(300, self._uncloak)  # safety net
+
+    def _uncloak(self):
+        if not self._uncloak_pending:
+            return
+        self._uncloak_pending = False
+        win.set_cloak(int(self.winId()), False)
+        if self.overlay.isVisible():
+            self._position_overlay()
+            win.set_cloak(int(self.overlay.winId()), False)
+        win.dwm_flush()  # the window is back on screen before the panel goes
+        self._placeholder.hide()
+    def _switch_fullscreen(self):
         # Read the real window state: Windows can leave fullscreen on its own (Win+Down, display change)
         # Leaving fullscreen, Qt first restores the normal window and only then maximizes it again,
         # so a maximized window flashed at its small size. While fullscreen, the normal size is
         # parked on the maximized area (no visible jump) and put back once maximized again.
         hwnd = int(self.winId())
-        if not self.isFullScreen():
+        if not self._media_fullscreen:
             self._fs_normal_rect = None
             if self.isMaximized():
                 self._fs_normal_rect = win.normal_rect(hwnd)
                 win.set_normal_rect(hwnd, win.maximized_normal_rect(hwnd))
+            # Set first: the state change below already redraws the chrome
+            self._media_fullscreen = True
             self.showFullScreen()
         elif self._fs_normal_rect:
+            self._media_fullscreen = False
             self.showMaximized()
             win.set_normal_rect(hwnd, self._fs_normal_rect)
             self._fs_normal_rect = None
         else:
+            self._media_fullscreen = False
             self.showNormal()
 
     # --- Window chrome & floating dock ---
@@ -1993,10 +2071,11 @@ class MainWindow(QMainWindow):
 
     def _update_chrome(self):
         """Edge-to-edge layout when maximized/fullscreen or showing video."""
-        edge = self.isMaximized() or self.isFullScreen()
-        self.titlebar_area.setVisible(not self.isFullScreen())
+        full = self._media_fullscreen
+        edge = self.isMaximized() or full
+        self.titlebar_area.setVisible(not full)
         # Maximized: caption buttons sit flush in the corner, like native Windows ones
-        maximized = self.isMaximized()
+        maximized = self.isMaximized() and not full
         if maximized:
             self.tb_layout.setContentsMargins(16, 0, 0, 0)
         else:
@@ -2010,7 +2089,6 @@ class MainWindow(QMainWindow):
                 b.setFixedSize(int(30 * 1.45), 30)
         self.max_btn.set_icon_name("restore" if maximized else "maximize")
         self.max_btn.setToolTip("Előző méret" if maximized else "Teljes méret")
-        full = self.isFullScreen()
         self.fullscreen_btn.set_icon_name("fullscreen-exit" if full else "fullscreen")
         self.fullscreen_btn.setToolTip("Kilépés a teljes képernyőből (F / Esc)" if full else "Teljes képernyő (F)")
         self.fullscreen_act.setText("Kilépés a teljes képernyőből" if full else "Teljes képernyő")

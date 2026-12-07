@@ -154,8 +154,12 @@ def main():
     if instance is not None:
         window.attach_instance(instance)
 
-    # Opens full size; the restore button still brings back the 1080×700 window
-    window.showMaximized()
+    # Opens as a normal 1080×700 window, centred on the screen; the maximize button enlarges it
+    area = app.primaryScreen().availableGeometry()
+    frame = window.frameGeometry()
+    frame.moveCenter(area.center())
+    window.move(frame.topLeft())
+    window.show()
 
     # LibVLC must get the video surface before the first play, or it opens its own
     # bare "Direct3D11 output" window without Prism's controls

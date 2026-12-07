@@ -285,6 +285,10 @@ class MainWindow(QMainWindow):
 
         self.is_video_mode = False
         self._fs_normal_rect = None    # maximized window's own restore size while fullscreen
+        # Fullscreen entered with F / the dock button. Not isFullScreen(): Qt also flags a
+        # maximized frameless window as fullscreen when it covers the whole monitor
+        # (auto-hidden taskbar), which would hide the title bar and menus on a plain maximize.
+        self._media_fullscreen = False
         self.dock_visible = True
         self._is_playing = False
         self.is_minimal_view = False
@@ -1057,6 +1061,10 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "overlay"):
             return  # UI not built yet
         if event.type() == QEvent.Type.WindowStateChange:
+            # Windows can leave fullscreen on its own (Win+Down, display change)
+            if self._media_fullscreen and not self.isFullScreen():
+                self._media_fullscreen = False
+                self._fs_normal_rect = None
             self._update_chrome()
             if self.isMinimized():
                 self.overlay.hide_now()
@@ -1103,7 +1111,7 @@ class MainWindow(QMainWindow):
 
     def keyPressEvent(self, event: QKeyEvent):
         # Every other key is a menu action shortcut (see _create_menubar)
-        if event.key() == Qt.Key.Key_Escape and self.isFullScreen():
+        if event.key() == Qt.Key.Key_Escape and self._media_fullscreen:
             self._toggle_fullscreen()
         super().keyPressEvent(event)
 
@@ -1956,17 +1964,21 @@ class MainWindow(QMainWindow):
         # so a maximized window flashed at its small size. While fullscreen, the normal size is
         # parked on the maximized area (no visible jump) and put back once maximized again.
         hwnd = int(self.winId())
-        if not self.isFullScreen():
+        if not self._media_fullscreen:
             self._fs_normal_rect = None
             if self.isMaximized():
                 self._fs_normal_rect = win.normal_rect(hwnd)
                 win.set_normal_rect(hwnd, win.maximized_normal_rect(hwnd))
+            # Set first: the state change below already redraws the chrome
+            self._media_fullscreen = True
             self.showFullScreen()
         elif self._fs_normal_rect:
+            self._media_fullscreen = False
             self.showMaximized()
             win.set_normal_rect(hwnd, self._fs_normal_rect)
             self._fs_normal_rect = None
         else:
+            self._media_fullscreen = False
             self.showNormal()
 
     # --- Window chrome & floating dock ---
@@ -1993,10 +2005,11 @@ class MainWindow(QMainWindow):
 
     def _update_chrome(self):
         """Edge-to-edge layout when maximized/fullscreen or showing video."""
-        edge = self.isMaximized() or self.isFullScreen()
-        self.titlebar_area.setVisible(not self.isFullScreen())
+        full = self._media_fullscreen
+        edge = self.isMaximized() or full
+        self.titlebar_area.setVisible(not full)
         # Maximized: caption buttons sit flush in the corner, like native Windows ones
-        maximized = self.isMaximized()
+        maximized = self.isMaximized() and not full
         if maximized:
             self.tb_layout.setContentsMargins(16, 0, 0, 0)
         else:
@@ -2010,7 +2023,6 @@ class MainWindow(QMainWindow):
                 b.setFixedSize(int(30 * 1.45), 30)
         self.max_btn.set_icon_name("restore" if maximized else "maximize")
         self.max_btn.setToolTip("Előző méret" if maximized else "Teljes méret")
-        full = self.isFullScreen()
         self.fullscreen_btn.set_icon_name("fullscreen-exit" if full else "fullscreen")
         self.fullscreen_btn.setToolTip("Kilépés a teljes képernyőből (F / Esc)" if full else "Teljes képernyő (F)")
         self.fullscreen_act.setText("Kilépés a teljes képernyőből" if full else "Teljes képernyő")

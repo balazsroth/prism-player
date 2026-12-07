@@ -205,6 +205,29 @@ class ControlOverlay(QWidget):
             self.hide()
 
 
+class WindowPlaceholder(QWidget):
+    """
+    A plain panel in the window's background colour, held in the window's place while the
+    real window changes size out of sight.
+    """
+    def __init__(self, owner: QWidget):
+        super().__init__(owner, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.NoDropShadowWindowHint | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.radius = 12
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = QPainterPath()
+        if self.radius:
+            path.addRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), self.radius, self.radius)
+        else:
+            path.addRect(QRectF(self.rect()))
+        painter.fillPath(path, LiquidTheme.BG_DARK)
+
 class MainWindow(QMainWindow):
     """Prism Player Main Window."""
 
@@ -289,6 +312,7 @@ class MainWindow(QMainWindow):
         # maximized frameless window as fullscreen when it covers the whole monitor
         # (auto-hidden taskbar), which would hide the title bar and menus on a plain maximize.
         self._media_fullscreen = False
+        self._uncloak_pending = False  # window hidden until a frame of its new size is painted
         self.dock_visible = True
         self._is_playing = False
         self.is_minimal_view = False
@@ -399,6 +423,7 @@ class MainWindow(QMainWindow):
         self.control_dock = self._create_control_dock()
         self.body_layout.addWidget(self.control_dock)
         self.overlay = ControlOverlay(self)
+        self._placeholder = WindowPlaceholder(self)  # created up front: showing it must be quick
 
         main_layout.addWidget(self.outer_card)
 
@@ -1146,6 +1171,12 @@ class MainWindow(QMainWindow):
             painter.drawPath(bg_path)
 
         painter.end()
+        if self._uncloak_pending:
+            # Uncloak once this frame matches the native window (Qt flushes it right after this)
+            dpr = self.devicePixelRatioF()
+            cw, ch = win.client_size(int(self.winId()))
+            if abs(cw - self.width() * dpr) <= 1 and abs(ch - self.height() * dpr) <= 1:
+                QTimer.singleShot(0, self._uncloak)
         if not self._first_painted:
             self._first_painted = True
             QTimer.singleShot(0, self._finish_startup)  # runs once this first frame is on screen
@@ -1953,12 +1984,47 @@ class MainWindow(QMainWindow):
             self._show_dock()
 
     def _toggle_maximize(self):
-        if self.isMaximized():
-            self.showNormal()
-        else:
-            self.showMaximized()
+        self._change_window_state(self.showNormal if self.isMaximized() else self.showMaximized)
 
     def _toggle_fullscreen(self):
+        self._change_window_state(self._switch_fullscreen)
+
+    def _change_window_state(self, apply):
+        """
+        Windows moves and resizes the translucent (layered) window at once, but keeps showing
+        Qt's last frame until the next one is painted: maximizing, the old small picture jumped
+        to the corner and only then grew. The window is cloaked (off screen, still active) until
+        a frame of the new size is in, and a plain panel in the window's colour holds its place
+        meanwhile, so the desktop doesn't flash through. A real still of the frame would cost
+        ~150 ms per click (LibVLC's video can only be read back through PrintWindow).
+        """
+        if self._uncloak_pending:  # a change still in progress: finish it first
+            self._uncloak()
+        ph = self._placeholder
+        ph.radius = 0 if (self.isMaximized() or self.isFullScreen()) else 12
+        ph.setGeometry(self.geometry())
+        ph.show()
+        ph.repaint()
+        win.dwm_flush()  # the panel is on screen before the window goes
+        self._uncloak_pending = True
+        win.set_cloak(int(self.winId()), True)
+        if self.overlay.isVisible():
+            win.set_cloak(int(self.overlay.winId()), True)
+        apply()
+        self.update()
+        QTimer.singleShot(300, self._uncloak)  # safety net
+
+    def _uncloak(self):
+        if not self._uncloak_pending:
+            return
+        self._uncloak_pending = False
+        win.set_cloak(int(self.winId()), False)
+        if self.overlay.isVisible():
+            self._position_overlay()
+            win.set_cloak(int(self.overlay.winId()), False)
+        win.dwm_flush()  # the window is back on screen before the panel goes
+        self._placeholder.hide()
+    def _switch_fullscreen(self):
         # Read the real window state: Windows can leave fullscreen on its own (Win+Down, display change)
         # Leaving fullscreen, Qt first restores the normal window and only then maximizes it again,
         # so a maximized window flashed at its small size. While fullscreen, the normal size is

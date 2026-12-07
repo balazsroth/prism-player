@@ -76,6 +76,28 @@ def maximized_normal_rect(hwnd: int) -> tuple:
     return w.left - dx, w.top - dy, w.right - dx, w.bottom - dy
 
 
+dwmapi = ctypes.WinDLL("dwmapi")
+dwmapi.DwmSetWindowAttribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+DWMWA_CLOAK = 13
+
+
+def set_cloak(hwnd: int, cloaked: bool):
+    """Hides the window from the screen without hiding it (stays active, keeps its taskbar button)."""
+    value = wintypes.BOOL(cloaked)
+    dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, ctypes.byref(value), ctypes.sizeof(value))
+
+
+def dwm_flush():
+    """Waits until the desktop compositor has put the latest window changes on screen."""
+    dwmapi.DwmFlush()
+
+
+def client_size(hwnd: int) -> tuple:
+    r = wintypes.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(r))
+    return r.right - r.left, r.bottom - r.top
+
+
 def read_msg(message) -> wintypes.MSG:
     """The MSG behind a QWidget.nativeEvent message pointer."""
     return wintypes.MSG.from_address(int(message))
